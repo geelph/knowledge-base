@@ -42,7 +42,7 @@ impl FolderEncryptService {
     ) -> FolderEncryptResult {
         let mut r = FolderEncryptResult::default();
         for &id in ids {
-            match NoteService::encrypt_note(db, vault, data_dir, id) {
+            match NoteService::encrypt_note_without_scrub(db, vault, data_dir, id) {
                 Ok(()) => r.done += 1,
                 Err(e) => {
                     log::warn!("[folder-encrypt] 笔记 {} 加密失败：{}", id, e);
@@ -50,7 +50,21 @@ impl FolderEncryptService {
                 }
             }
         }
+        if r.done > 0 {
+            NoteService::scrub_after_encrypt(db);
+        }
         r
+    }
+
+    /// 把隐藏笔记里还是明文的全部加密（隐藏本身不加密，见 `services::hidden_pin`）
+    pub fn encrypt_hidden(
+        db: &Database,
+        vault: &RwLock<VaultState>,
+        data_dir: &Path,
+    ) -> Result<FolderEncryptResult, AppError> {
+        Self::require_unlocked(db, vault)?;
+        let ids = db.list_plain_hidden_note_ids()?;
+        Ok(Self::encrypt_many(db, vault, data_dir, &ids))
     }
 
     /// 加密文件夹：打标记 + 把子树里现有的明文笔记全部加密
@@ -252,6 +266,85 @@ mod tests {
         db.set_folder_encrypted(sub, true).unwrap();
         FolderEncryptService::decrypt_folder(&db, &vault, dir.path(), sub).unwrap();
         assert!(is_enc(&db, n), "父文件夹仍加密，子文件夹取消标记不应解密");
+    }
+
+    #[test]
+    fn encrypt_hidden_only_touches_hidden_plain_text_notes() {
+        let (db, vault, dir) = setup();
+        let hidden = note(&db, None, "藏起来的");
+        let visible = note(&db, None, "看得见的");
+        let board = note(&db, None, "{}");
+        db.set_note_hidden(hidden, true).unwrap();
+        db.set_note_hidden(board, true).unwrap();
+        db.conn_lock()
+            .unwrap()
+            .execute("UPDATE notes SET note_type = 'whiteboard' WHERE id = ?1", [board])
+            .unwrap();
+
+        let r = FolderEncryptService::encrypt_hidden(&db, &vault, dir.path()).unwrap();
+        assert_eq!((r.done, r.failed), (1, 0));
+        assert!(is_enc(&db, hidden) && !is_enc(&db, visible) && !is_enc(&db, board));
+        assert!(db.list_plain_hidden_note_ids().unwrap().is_empty());
+
+        VaultService::lock(&vault).unwrap();
+        assert!(FolderEncryptService::encrypt_hidden(&db, &vault, dir.path()).is_err());
+    }
+
+    /// 加密后整个库文件（含 WAL）里都不该再搜到原文：正文、历史版本、全文索引
+    #[test]
+    fn encrypting_leaves_no_plaintext_in_db_file() {
+        let dir = TmpDir(std::env::temp_dir().join(format!("kb-enc-residue-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let path = dir.path().join("t.db");
+        let contains = |needle: &str| {
+            ["t.db", "t.db-wal"].iter().any(|f| {
+                std::fs::read(dir.path().join(f))
+                    .map(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+                    .unwrap_or(false)
+            })
+        };
+        let db = Database::init(path.to_str().unwrap()).unwrap();
+        let vault = RwLock::new(VaultState::default());
+        VaultService::setup(&db, &vault, "test-password").unwrap();
+        // 正文要够长，才会用到溢出页
+        let body = |w: &str| format!("{w} ").repeat(1500);
+        let n = note(&db, None, &body("oldsecretzq"));
+        for i in 0..20 {
+            note(&db, None, &format!("别的笔记 {i}"));
+        }
+        NoteService::update(
+            &db,
+            n,
+            &NoteInput { title: "t".into(), content: body("newsecretzq"), folder_id: None },
+        )
+        .unwrap();
+        assert_eq!(db.list_note_snapshots(n, None).unwrap().len(), 1, "前提：有一份明文历史版本");
+        assert!(contains("oldsecretzq") && contains("newsecretzq"), "前提：加密前搜得到");
+
+        NoteService::encrypt_note(&db, &vault, dir.path(), n).unwrap();
+        assert!(db.list_note_snapshots(n, None).unwrap().is_empty());
+        assert!(!contains("oldsecretzq"), "历史版本残留");
+        assert!(!contains("newsecretzq"), "正文残留");
+        assert!(NoteService::decrypt_note(&db, &vault, n).unwrap().contains("newsecretzq"));
+    }
+
+    /// 老版本加密时没删历史版本：重新打开库时补清，没加密的笔记不受影响
+    #[test]
+    fn reopening_purges_old_snapshots_of_encrypted_notes() {
+        let dir = TmpDir(std::env::temp_dir().join(format!("kb-enc-purge-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let path = dir.path().join("t.db");
+        let (enc, plain) = {
+            let db = Database::init(path.to_str().unwrap()).unwrap();
+            let (enc, plain) = (note(&db, None, "a"), note(&db, None, "b"));
+            db.enable_note_encryption(enc, "🔒 已加密", b"blob").unwrap();
+            db.insert_note_snapshot(enc, "加密前的明文", "auto", None).unwrap();
+            db.insert_note_snapshot(plain, "普通历史", "auto", None).unwrap();
+            (enc, plain)
+        };
+        let db = Database::init(path.to_str().unwrap()).unwrap();
+        assert!(db.list_note_snapshots(enc, None).unwrap().is_empty());
+        assert_eq!(db.list_note_snapshots(plain, None).unwrap().len(), 1);
     }
 
     #[test]

@@ -58,8 +58,9 @@ pub fn vault_lock(state: State<'_, AppState>) -> Result<(), String> {
 
 // ─── 笔记加密 ─────────────────────────────────
 
-/// 把一篇笔记切换到加密态：读明文 content → vault 加密 → 写 blob + 占位
-#[tauri::command]
+/// 把一篇笔记切换到加密态：读明文 content → vault 加密 → 写 blob + 占位。
+/// 还要合并全文索引清掉旧明文，大库上可能要几百毫秒，故不占主线程
+#[tauri::command(async)]
 pub fn encrypt_note(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     NoteService::encrypt_note(&state.db, &state.vault, &state.data_dir, id)
         .map_err(|e| e.to_string())
@@ -87,6 +88,23 @@ pub async fn encrypt_folder(
     id: i64,
 ) -> Result<FolderEncryptResult, String> {
     FolderEncryptService::encrypt_folder(&state.db, &state.vault, &state.data_dir, id)
+        .map_err(|e| e.to_string())
+}
+
+/// 还有多少篇隐藏笔记是明文、可以加密（隐藏页「全部加密」按钮用）
+#[tauri::command(async)]
+pub fn count_plain_hidden_notes(state: State<'_, AppState>) -> Result<usize, String> {
+    state
+        .db
+        .list_plain_hidden_note_ids()
+        .map(|ids| ids.len())
+        .map_err(|e| e.to_string())
+}
+
+/// 把还是明文的隐藏笔记全部加密。需保险库已解锁
+#[tauri::command(async)]
+pub fn encrypt_hidden_notes(state: State<'_, AppState>) -> Result<FolderEncryptResult, String> {
+    FolderEncryptService::encrypt_hidden(&state.db, &state.vault, &state.data_dir)
         .map_err(|e| e.to_string())
 }
 

@@ -305,6 +305,8 @@ impl Database {
                     id
                 ],
             )?;
+            // 本地原来可能是明文笔记：加密前的历史版本不能留
+            conn.execute("DELETE FROM note_snapshots WHERE note_id = ?1", params![id])?;
             Ok(id)
         } else {
             conn.execute(
@@ -1021,6 +1023,21 @@ impl Database {
                 .collect::<Result<Vec<_>, _>>()?
         };
         Ok((notes, total))
+    }
+
+    /// 隐藏笔记里还能加密的：未回收、还是明文；白板（加密后画布读不了）和临时打开的外部文件不算
+    pub fn list_plain_hidden_note_ids(&self) -> Result<Vec<i64>, AppError> {
+        let conn = self.conn_lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM notes
+             WHERE is_deleted = 0 AND is_hidden = 1 AND is_encrypted = 0
+               AND is_scratch = 0 AND note_type <> 'whiteboard'
+             ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// 返回所有"含至少一篇隐藏笔记"的 folder_id（含 None 表示有未分类的隐藏笔记）
